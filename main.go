@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,12 +21,190 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
+
+//go:embed assets/*
+var embeddedAssets embed.FS
+
+var placeholderIconRe = regexp.MustCompile(`(?is)<link\b(?:[^>"']|"[^"]*"|'[^']*')*\brel=["']icon["'](?:[^>"']|"[^"]*"|'[^']*')*/?>`)
+
+const officialIconLinks = `<link rel="icon" type="image/svg+xml" href="/favicon.svg" sizes="any" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" type="image/png" href="/antigravity-logo.png" sizes="276x276" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
+    <link rel="manifest" href="/manifest.webmanifest" />`
+
+const webManifestJSON = `{
+  "name": "Antigravity",
+  "short_name": "Antigravity",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "icons": [
+    { "src": "/antigravity-logo.png", "sizes": "276x276", "type": "image/png" },
+    { "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
+`
+
+func serveIconAsset(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	var assetPath, contentType string
+	switch r.URL.Path {
+	case "/favicon.svg":
+		assetPath, contentType = "assets/favicon.svg", "image/svg+xml; charset=utf-8"
+	case "/favicon.ico":
+		assetPath, contentType = "assets/favicon.ico", "image/x-icon"
+	case "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png":
+		assetPath, contentType = "assets/apple-touch-icon.png", "image/png"
+	case "/antigravity-logo.png":
+		assetPath, contentType = "assets/antigravity-logo.png", "image/png"
+	case "/manifest.webmanifest":
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, webManifestJSON)
+		}
+		return true
+	default:
+		return false
+	}
+
+	data, err := embeddedAssets.ReadFile(assetPath)
+	if err != nil {
+		return false
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
+	}
+	return true
+}
+
+func injectOfficialIconsHTML(html []byte) []byte {
+	if placeholderIconRe.Match(html) {
+		return placeholderIconRe.ReplaceAll(html, []byte(officialIconLinks))
+	}
+	lower := bytes.ToLower(html)
+	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
+		out := make([]byte, 0, len(html)+len(officialIconLinks)+8)
+		out = append(out, html[:idx]...)
+		out = append(out, '\n')
+		out = append(out, []byte(officialIconLinks)...)
+		out = append(out, '\n')
+		out = append(out, html[idx:]...)
+		return out
+	}
+	return html
+}
+
+func isPotentialHTMLRoute(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	p := r.URL.Path
+	if p == "/" || p == "/index.html" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		return true
+	}
+	// SPA routes typically have no file extension in the last path segment.
+	lastSeg := p[strings.LastIndex(p, "/")+1:]
+	return lastSeg != "" && !strings.Contains(lastSeg, ".")
+}
+
+func buildProxyHandler(target *url.URL, csrfToken string) http.Handler {
+	// Pure reverse proxy: HTTP/1.1 + WebSocket passthrough + zero-buffer streaming.
+	// Only replaces the 🎁 placeholder favicon tag in HTML SPA documents with Google's official Antigravity icons.
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
+	proxy.Transport = &http.Transport{
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
+
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		clientOrigin := strings.TrimSpace(req.Header.Get("Origin"))
+		maybeHTML := isPotentialHTMLRoute(req)
+		origDirector(req)
+		req.Host = target.Host
+		req.Header.Set("Origin", target.String())
+		req.Header.Set("x-codeium-csrf-token", csrfToken)
+		if clientOrigin != "" {
+			req.Header.Set("X-Client-Origin-Internal", clientOrigin)
+		} else {
+			req.Header.Del("X-Client-Origin-Internal")
+		}
+		if maybeHTML {
+			req.Header.Del("Accept-Encoding")
+			req.Header.Del("If-None-Match")
+			req.Header.Del("If-Modified-Since")
+		}
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.Request != nil {
+			if clientOrigin := resp.Request.Header.Get("X-Client-Origin-Internal"); clientOrigin != "" {
+				if resp.Header.Get("Access-Control-Allow-Origin") != "" {
+					resp.Header.Set("Access-Control-Allow-Origin", clientOrigin)
+				}
+			}
+			if resp.Request.Method == http.MethodGet &&
+				resp.StatusCode == http.StatusOK &&
+				strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") &&
+				resp.Header.Get("Content-Encoding") == "" {
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil {
+					return err
+				}
+				updated := injectOfficialIconsHTML(body)
+				resp.Body = io.NopCloser(bytes.NewReader(updated))
+				resp.ContentLength = int64(len(updated))
+				resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
+				resp.Header.Del("ETag")
+			}
+		}
+		return nil
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, proxyErr error) {
+		if errors.Is(proxyErr, context.Canceled) {
+			return
+		}
+		log.Printf("[proxy] %s %s -> %v", r.Method, r.URL.Path, proxyErr)
+		http.Error(w, "Upstream language_server unavailable", http.StatusBadGateway)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveIconAsset(w, r) {
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})
+}
 
 const (
 	defaultAPIServerURL      = "https://generativelanguage.googleapis.com"
@@ -347,57 +527,12 @@ func main() {
 		log.Fatalf("parse upstream url: %v", err)
 	}
 
-	// Pure zero-patch reverse proxy: HTTP/1.1 + WebSocket passthrough + zero-buffer streaming.
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1
-	proxy.Transport = &http.Transport{
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-	}
-
-	origDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		clientOrigin := strings.TrimSpace(req.Header.Get("Origin"))
-		origDirector(req)
-		req.Host = target.Host
-		req.Header.Set("Origin", target.String())
-		req.Header.Set("x-codeium-csrf-token", csrfToken)
-		if clientOrigin != "" {
-			req.Header.Set("X-Client-Origin-Internal", clientOrigin)
-		} else {
-			req.Header.Del("X-Client-Origin-Internal")
-		}
-	}
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		if resp.Request != nil {
-			if clientOrigin := resp.Request.Header.Get("X-Client-Origin-Internal"); clientOrigin != "" {
-				if resp.Header.Get("Access-Control-Allow-Origin") != "" {
-					resp.Header.Set("Access-Control-Allow-Origin", clientOrigin)
-				}
-			}
-		}
-		return nil
-	}
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, proxyErr error) {
-		if errors.Is(proxyErr, context.Canceled) {
-			return
-		}
-		log.Printf("[proxy] %s %s -> %v", r.Method, r.URL.Path, proxyErr)
-		http.Error(w, "Upstream language_server unavailable", http.StatusBadGateway)
-	}
+	handler := buildProxyHandler(target, csrfToken)
 
 	addr := fmt.Sprintf("%s:%d", *bind, *port)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           basicAuthMiddleware(*password, proxy),
+		Handler:           basicAuthMiddleware(*password, handler),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
