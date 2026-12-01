@@ -1,0 +1,5 @@
+antigravity-webui
+bin/
+.runtime/
+*.log
+.env
