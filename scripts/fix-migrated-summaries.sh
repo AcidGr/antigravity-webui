@@ -18,8 +18,8 @@ python3 - "$DRY_RUN" << 'PY'
 import os, shutil, sqlite3, sys, time
 
 dry_run = (sys.argv[1] == "yes")
-dst_dir = "/root/.gemini/antigravity"
-src_dir = "/root/.gemini/antigravity-cli"
+dst_dir = os.path.expanduser("~/.gemini/antigravity")
+src_dir = os.path.expanduser("~/.gemini/antigravity-cli")
 dst_pb = os.path.join(dst_dir, "agyhub_summaries_proto.pb")
 src_pb = os.path.join(src_dir, "agyhub_summaries_proto.pb")
 dst_conv_dir = os.path.join(dst_dir, "conversations")
