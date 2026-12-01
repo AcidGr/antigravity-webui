@@ -121,10 +121,29 @@ go build -o antigravity-webui .
 
 ## First-Time Google Sign-In
 
-1. Start the service (`agy-web fg` or `agy-web bg`) and open `http://127.0.0.1:8765` in your browser.
-2. Open **Settings** in the Antigravity WebUI and click **Sign in with Google**.
-3. On headless Linux machines without a desktop browser opener, the built-in `xdg-open` shim captures the official Google OAuth URL and prints it in the logs (and writes it to `.runtime/oauth-url.txt`).
-4. Open that URL in your browser to complete sign-in. Credentials are stored natively by Google's `language_server` at `~/.gemini/jetski-standalone-oauth-token`.
+Start the service (`agy-web fg` or `agy-web bg`) and open the WebUI in your browser (`http://127.0.0.1:8765` locally, or `http://<host-or-tailscale-ip>:8765` remotely). Click **Continue with Google** (or open **Settings → Sign in**).
+
+> **Note:** Google's official `language_server` attempts to open the system browser on the host via `xdg-open` rather than popping a browser tab via JS. On headless Linux machines, our built-in `xdg-open` shim captures the OAuth URL, prints it in the logs (`.runtime/webui.log`), and appends it to `.runtime/oauth-url.txt`.
+
+### Option A: Same-Device / Local Browser (`http://127.0.0.1:8765`)
+
+1. Click **Continue with Google**.
+2. Click **Copy sign-in link** below the spinner (or grab the latest URL from `.runtime/oauth-url.txt`).
+3. Open the URL in your browser on the same device and complete Google sign-in — Google will redirect to `http://localhost:<ephemeral-port>/...` and finish automatically.
+
+### Option B: Remote / Tailscale / VPS / Headless Server (Recommended for Remote Access)
+
+When accessing the WebUI from another device (e.g., over Tailscale or LAN), the default `loopback` sign-in link redirects back to `localhost:<ephemeral-port>` on the **client** device and will fail to connect to the server. Use Antigravity's built-in **Authorization Code** mode instead:
+
+1. Click **Continue with Google**.
+2. Click **`Trouble signing in? Enter authorization code`** below the spinner to switch the login session to authorization-code mode.
+3. **After switching**, click **Copy sign-in link** (the link updates automatically; if your browser blocks clipboard access over plain HTTP, copy the latest URL from `.runtime/oauth-url.txt` or `.runtime/webui.log` on the server).
+4. Open that URL in any browser and sign in with Google. The callback page will display an **Authorization code**.
+5. Paste the code into the **Authorization code** field in the WebUI and click **Submit code**.
+
+*(Fallback if you already finished Google sign-in in default `loopback` mode and landed on a failed `http://localhost:<port>/...` page: copy the full URL from your browser's address bar and run `curl "<full-localhost-callback-url>"` directly in the server's terminal.)*
+
+Credentials are stored natively by Google's `language_server` at `~/.gemini/jetski-standalone-oauth-token`.
 
 ---
 
@@ -154,6 +173,10 @@ Google Antigravity / CloudCode Backend
 * This project is **not affiliated with or endorsed by Google**.
 * It does **not** redistribute any Google binaries (downloaded directly from Google's official servers by the user), does **not** extract or export Google OAuth tokens, and does **not** expose Antigravity as an external model API proxy.
 * Intended for **personal, single-user local access only**. Do not expose your instance publicly or share your personal account entitlements with other users.
+
+## Community
+
+* [LINUX DO](https://linux.do)
 
 ## License
 
