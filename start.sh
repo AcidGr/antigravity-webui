@@ -5,7 +5,7 @@ SOURCE="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
 cd "$DIR"
 
-export PORT="${PORT:-8765}"
+export PORT="${PORT:-20307}"
 export HOST="${HOST:-0.0.0.0}"
 
 RUNTIME_DIR="$DIR/.runtime"
