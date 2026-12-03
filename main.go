@@ -8,6 +8,8 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"embed"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -95,6 +98,165 @@ func serveIconAsset(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+const sidecarProxyPrefix = "/_sidecar_proxy/"
+
+var (
+	headOpenTagRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	sidecarRootAttrRe   = regexp.MustCompile(`(?i)(\b(?:src|href|action)\s*=\s*)(?:"(/[^"]*)"|'(/[^']*)')`)
+	setCookiePathAttrRe = regexp.MustCompile(`(?i)(;\s*path=)([^;]*)`)
+)
+
+const mainSidecarIframeShim = `<script data-agy-sidecar-iframe-shim>(function(){
+  var host=(location.hostname||"").toLowerCase();
+  var isLoopback=host==="localhost"||host==="127.0.0.1"||host==="::1"||host==="[::1]";
+  if(isLoopback&&location.protocol==="http:")return;
+  function rewrite(el,val){
+    if(typeof val!=="string"||!val)return val;
+    if(el&&el.dataset&&el.dataset.testid==="browser-iframe")return val;
+    try{
+      var u=new URL(val,location.href);
+      var h=u.hostname.toLowerCase();
+      if((u.protocol==="http:"||u.protocol==="https:")&&
+         (h==="localhost"||h==="127.0.0.1"||h==="::1"||h==="[::1]")&&
+         u.port&&!(h===host&&u.port===location.port)&&
+         !u.pathname.startsWith("/_sidecar_proxy/")){
+        return location.origin+"/_sidecar_proxy/"+u.port+u.pathname+u.search+u.hash;
+      }
+    }catch(_){}
+    return val;
+  }
+  var desc=Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype,"src");
+  if(desc&&desc.set){
+    Object.defineProperty(HTMLIFrameElement.prototype,"src",{
+      configurable:true,
+      enumerable:desc.enumerable,
+      get:desc.get,
+      set:function(v){return desc.set.call(this,rewrite(this,v));}
+    });
+  }
+  var origSetAttr=Element.prototype.setAttribute;
+  Element.prototype.setAttribute=function(name,value){
+    if(this instanceof HTMLIFrameElement&&typeof name==="string"&&name.toLowerCase()==="src"){
+      value=rewrite(this,value);
+    }
+    return origSetAttr.call(this,name,value);
+  };
+})();</script>`
+
+func buildSidecarRuntimeShim(port int) string {
+	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+	return fmt.Sprintf(`<script data-agy-sidecar-shim>(function(){
+  var P=%q;
+  var PORT=%q;
+  function rw(u){
+    if(typeof u!=="string"||!u)return u;
+    if(u.startsWith(P+"/")||u===P)return u;
+    if(u.charAt(0)==="#")return u;
+    if(/^(?:data|blob|javascript|mailto|tel|about):/i.test(u))return u;
+    if(u.charAt(0)==="/"&&u.charAt(1)!=="/")return P+u;
+    try{
+      var parsed=new URL(u,location.href);
+      var pr=parsed.protocol;
+      if(pr!=="http:"&&pr!=="https:"&&pr!=="ws:"&&pr!=="wss:")return u;
+      var h=parsed.hostname.toLowerCase();
+      if((h==="localhost"||h==="127.0.0.1"||h==="::1"||h==="[::1]")&&parsed.port===PORT&&!parsed.pathname.startsWith(P+"/")){
+        var outProto=(pr==="ws:"||pr==="wss:")?(location.protocol==="https:"?"wss:":"ws:"):location.protocol;
+        return outProto+"//"+location.host+P+parsed.pathname+parsed.search+parsed.hash;
+      }
+      if(parsed.origin===location.origin&&parsed.pathname.charAt(0)==="/"&&!parsed.pathname.startsWith(P+"/")){
+        return parsed.origin+P+parsed.pathname+parsed.search+parsed.hash;
+      }
+    }catch(_){}
+    return u;
+  }
+  var origFetch=window.fetch;
+  if(origFetch){
+    window.fetch=function(input,init){
+      if(typeof input==="string"){
+        input=rw(input);
+      }else if(typeof URL!=="undefined"&&input instanceof URL){
+        input=rw(input.href);
+      }else if(typeof Request!=="undefined"&&input instanceof Request){
+        var next=rw(input.url);
+        if(next!==input.url)input=new Request(next,input);
+      }
+      return origFetch.call(this,input,init);
+    };
+  }
+  if(typeof XMLHttpRequest!=="undefined"&&XMLHttpRequest.prototype&&XMLHttpRequest.prototype.open){
+    var origOpen=XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open=function(method,url){
+      var args=Array.prototype.slice.call(arguments);
+      if(typeof url==="string")args[1]=rw(url);
+      else if(typeof URL!=="undefined"&&url instanceof URL)args[1]=rw(url.href);
+      return origOpen.apply(this,args);
+    };
+  }
+  if(typeof window.EventSource==="function"){
+    var OrigES=window.EventSource;
+    window.EventSource=function(url,init){
+      var next=typeof url==="string"?rw(url):(typeof URL!=="undefined"&&url instanceof URL?rw(url.href):url);
+      return new OrigES(next,init);
+    };
+    window.EventSource.prototype=OrigES.prototype;
+  }
+  if(typeof window.WebSocket==="function"){
+    var OrigWS=window.WebSocket;
+    window.WebSocket=function(url,protocols){
+      var next=typeof url==="string"?rw(url):(typeof URL!=="undefined"&&url instanceof URL?rw(url.href):url);
+      if(typeof next==="string"&&next.charAt(0)==="/"){
+        next=(location.protocol==="https:"?"wss://":"ws://")+location.host+next;
+      }
+      return protocols!==undefined?new OrigWS(next,protocols):new OrigWS(next);
+    };
+    window.WebSocket.prototype=OrigWS.prototype;
+    window.WebSocket.CONNECTING=OrigWS.CONNECTING;
+    window.WebSocket.OPEN=OrigWS.OPEN;
+    window.WebSocket.CLOSING=OrigWS.CLOSING;
+    window.WebSocket.CLOSED=OrigWS.CLOSED;
+  }
+  function hookProp(Ctor,prop){
+    if(typeof Ctor==="undefined"||!Ctor.prototype)return;
+    var d=Object.getOwnPropertyDescriptor(Ctor.prototype,prop);
+    if(!d||!d.set)return;
+    Object.defineProperty(Ctor.prototype,prop,{
+      configurable:true,
+      enumerable:d.enumerable,
+      get:d.get,
+      set:function(v){return d.set.call(this,typeof v==="string"?rw(v):v);}
+    });
+  }
+  hookProp(typeof HTMLImageElement!=="undefined"?HTMLImageElement:undefined,"src");
+  hookProp(typeof HTMLScriptElement!=="undefined"?HTMLScriptElement:undefined,"src");
+  hookProp(typeof HTMLLinkElement!=="undefined"?HTMLLinkElement:undefined,"href");
+  hookProp(typeof HTMLMediaElement!=="undefined"?HTMLMediaElement:undefined,"src");
+  hookProp(typeof HTMLSourceElement!=="undefined"?HTMLSourceElement:undefined,"src");
+  hookProp(typeof HTMLIFrameElement!=="undefined"?HTMLIFrameElement:undefined,"src");
+  hookProp(typeof HTMLFormElement!=="undefined"?HTMLFormElement:undefined,"action");
+  var origSetAttr=Element.prototype.setAttribute;
+  Element.prototype.setAttribute=function(name,value){
+    if(typeof name==="string"&&typeof value==="string"){
+      var lower=name.toLowerCase();
+      if(lower==="src"||lower==="href"||lower==="action")value=rw(value);
+    }
+    return origSetAttr.call(this,name,value);
+  };
+  var ihDesc=Object.getOwnPropertyDescriptor(Element.prototype,"innerHTML");
+  if(ihDesc&&ihDesc.set){
+    var htmlAttrRe=/(<(?:img|script|link|audio|video|source|iframe)\b[^>]*?\s(?:src|href)\s*=\s*["'])\/(?!\/|_sidecar_proxy\/)/gi;
+    Object.defineProperty(Element.prototype,"innerHTML",{
+      configurable:true,
+      enumerable:ihDesc.enumerable,
+      get:ihDesc.get,
+      set:function(v){
+        if(typeof v==="string"&&v.indexOf("/")!==-1)v=v.replace(htmlAttrRe,"$1"+P+"/");
+        return ihDesc.set.call(this,v);
+      }
+    });
+  }
+})();</script>`, prefix, strconv.Itoa(port))
+}
+
 func injectOfficialIconsHTML(html []byte) []byte {
 	if placeholderIconRe.Match(html) {
 		return placeholderIconRe.ReplaceAll(html, []byte(officialIconLinks))
@@ -110,6 +272,310 @@ func injectOfficialIconsHTML(html []byte) []byte {
 		return out
 	}
 	return html
+}
+
+func injectMainWebUIHTML(html []byte) []byte {
+	out := injectOfficialIconsHTML(html)
+	lower := bytes.ToLower(out)
+	if idx := bytes.Index(lower, []byte("</head>")); idx >= 0 {
+		res := make([]byte, 0, len(out)+len(mainSidecarIframeShim)+4)
+		res = append(res, out[:idx]...)
+		res = append(res, '\n')
+		res = append(res, []byte(mainSidecarIframeShim)...)
+		res = append(res, '\n')
+		res = append(res, out[idx:]...)
+		return res
+	}
+	return out
+}
+
+func rewriteSidecarHTML(html []byte, port int) []byte {
+	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+	rewritten := sidecarRootAttrRe.ReplaceAllFunc(html, func(match []byte) []byte {
+		sub := sidecarRootAttrRe.FindSubmatch(match)
+		if len(sub) < 4 {
+			return match
+		}
+		attrPrefix := sub[1]
+		quote := byte('"')
+		pathBytes := sub[2]
+		if len(pathBytes) == 0 {
+			quote = '\''
+			pathBytes = sub[3]
+		}
+		p := string(pathBytes)
+		if strings.HasPrefix(p, "//") || strings.HasPrefix(p, sidecarProxyPrefix) {
+			return match
+		}
+		var buf bytes.Buffer
+		buf.Write(attrPrefix)
+		buf.WriteByte(quote)
+		buf.WriteString(prefix)
+		buf.WriteString(p)
+		buf.WriteByte(quote)
+		return buf.Bytes()
+	})
+
+	shim := buildSidecarRuntimeShim(port)
+	if loc := headOpenTagRe.FindIndex(rewritten); loc != nil {
+		out := make([]byte, 0, len(rewritten)+len(shim)+4)
+		out = append(out, rewritten[:loc[1]]...)
+		out = append(out, '\n')
+		out = append(out, []byte(shim)...)
+		out = append(out, '\n')
+		out = append(out, rewritten[loc[1]:]...)
+		return out
+	}
+	out := make([]byte, 0, len(rewritten)+len(shim)+2)
+	out = append(out, []byte(shim)...)
+	out = append(out, '\n')
+	out = append(out, rewritten...)
+	return out
+}
+
+func rewriteSidecarSetCookie(cookie string, port int) string {
+	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+	if loc := setCookiePathAttrRe.FindStringSubmatchIndex(cookie); loc != nil {
+		pathVal := strings.TrimSpace(cookie[loc[4]:loc[5]])
+		newPath := prefix + "/"
+		if strings.HasPrefix(pathVal, prefix+"/") || pathVal == prefix {
+			newPath = pathVal
+		} else if strings.HasPrefix(pathVal, "/") && pathVal != "/" {
+			newPath = prefix + pathVal
+		}
+		return cookie[:loc[4]] + newPath + cookie[loc[5]:]
+	}
+	return cookie + "; Path=" + prefix + "/"
+}
+
+func rewriteSidecarLocation(location string, port int) string {
+	prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+	trimmed := strings.TrimSpace(location)
+	if trimmed == "" {
+		return location
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		if strings.HasPrefix(trimmed, prefix+"/") || trimmed == prefix {
+			return trimmed
+		}
+		return prefix + trimmed
+	}
+	if u, err := url.Parse(trimmed); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		h := strings.ToLower(u.Hostname())
+		if (h == "localhost" || h == "127.0.0.1" || h == "::1") && u.Port() == strconv.Itoa(port) {
+			p := u.EscapedPath()
+			if p == "" {
+				p = "/"
+			}
+			if !strings.HasPrefix(p, prefix+"/") && p != prefix {
+				p = prefix + p
+			}
+			if u.RawQuery != "" {
+				p += "?" + u.RawQuery
+			}
+			if u.Fragment != "" {
+				p += "#" + u.Fragment
+			}
+			return p
+		}
+	}
+	return location
+}
+
+func extractLoopbackPort(rawURL string) (int, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return 0, false
+	}
+	h := strings.ToLower(u.Hostname())
+	if h != "localhost" && h != "127.0.0.1" && h != "::1" {
+		return 0, false
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+func parseSidecarProxyPath(rawPath string) (port int, restPath string, needsSlashRedirect bool, ok bool) {
+	if !strings.HasPrefix(rawPath, sidecarProxyPrefix) {
+		return 0, "", false, false
+	}
+	tail := strings.TrimPrefix(rawPath, sidecarProxyPrefix)
+	if tail == "" {
+		return 0, "", false, false
+	}
+	portStr := tail
+	rest := ""
+	if idx := strings.IndexByte(tail, '/'); idx >= 0 {
+		portStr = tail[:idx]
+		rest = tail[idx:]
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, "", false, false
+	}
+	if rest == "" {
+		return p, "/", true, true
+	}
+	return p, rest, false, true
+}
+
+type sidecarAllowFunc func(ctx context.Context, port int) bool
+
+type sidecarPortRegistry struct {
+	target    *url.URL
+	csrfToken string
+	client    *http.Client
+
+	mu          sync.RWMutex
+	ports       map[int]struct{}
+	lastRefresh time.Time
+}
+
+func newSidecarPortRegistry(target *url.URL, csrfToken string) *sidecarPortRegistry {
+	return &sidecarPortRegistry{
+		target:    target,
+		csrfToken: csrfToken,
+		client: &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+				ForceAttemptHTTP2: false,
+			},
+		},
+		ports: make(map[int]struct{}),
+	}
+}
+
+func (r *sidecarPortRegistry) updateFromPayload(payload []byte) {
+	var msg struct {
+		Sidecars []struct {
+			BaseURL string `json:"baseUrl"`
+		} `json:"sidecars"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+	next := make(map[int]struct{}, len(msg.Sidecars))
+	for _, sc := range msg.Sidecars {
+		if port, ok := extractLoopbackPort(sc.BaseURL); ok {
+			next[port] = struct{}{}
+		}
+	}
+	r.mu.Lock()
+	r.ports = next
+	r.lastRefresh = time.Now()
+	r.mu.Unlock()
+}
+
+func (r *sidecarPortRegistry) openSubscribeStream(ctx context.Context) (*http.Response, error) {
+	endpoint := strings.TrimRight(r.target.String(), "/") + "/exa.language_server_pb.LanguageServerService/SubscribeToSidecars"
+	// Connect streaming envelope: 1-byte flags (0 = uncompressed) + 4-byte big-endian length + "{}"
+	var env [7]byte
+	env[0] = 0
+	binary.BigEndian.PutUint32(env[1:5], 2)
+	env[5] = '{'
+	env[6] = '}'
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(env[:]))
+	if err != nil {
+		return nil, err
+	}
+	req.Host = r.target.Host
+	req.Header.Set("Origin", r.target.String())
+	req.Header.Set("Content-Type", "application/connect+json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("x-codeium-csrf-token", r.csrfToken)
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("SubscribeToSidecars returned HTTP %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+func readConnectFrame(rd io.Reader) (flags byte, payload []byte, err error) {
+	var hdr [5]byte
+	if _, err = io.ReadFull(rd, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	flags = hdr[0]
+	length := binary.BigEndian.Uint32(hdr[1:5])
+	if length > 8*1024*1024 {
+		return 0, nil, fmt.Errorf("connect frame too large: %d", length)
+	}
+	payload = make([]byte, length)
+	if _, err = io.ReadFull(rd, payload); err != nil {
+		return 0, nil, err
+	}
+	return flags, payload, nil
+}
+
+func (r *sidecarPortRegistry) Start(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		resp, err := r.openSubscribeStream(ctx)
+		if err == nil {
+			for {
+				flags, payload, frameErr := readConnectFrame(resp.Body)
+				if frameErr != nil {
+					break
+				}
+				// flags == 0: uncompressed JSON message; flags & 0x02: end-of-stream trailer
+				if flags == 0 {
+					r.updateFromPayload(payload)
+				}
+				if flags&0x02 != 0 {
+					break
+				}
+			}
+			_ = resp.Body.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (r *sidecarPortRegistry) refreshOnce(ctx context.Context) {
+	r.mu.RLock()
+	recent := time.Since(r.lastRefresh) < 500*time.Millisecond
+	r.mu.RUnlock()
+	if recent {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	resp, err := r.openSubscribeStream(reqCtx)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if flags, payload, err := readConnectFrame(resp.Body); err == nil && flags == 0 {
+		r.updateFromPayload(payload)
+	}
+}
+
+func (r *sidecarPortRegistry) IsAllowed(ctx context.Context, port int) bool {
+	r.mu.RLock()
+	_, ok := r.ports[port]
+	r.mu.RUnlock()
+	if ok {
+		return true
+	}
+	r.refreshOnce(ctx)
+	r.mu.RLock()
+	_, ok = r.ports[port]
+	r.mu.RUnlock()
+	return ok
 }
 
 func isPotentialHTMLRoute(r *http.Request) bool {
@@ -129,8 +595,13 @@ func isPotentialHTMLRoute(r *http.Request) bool {
 }
 
 func buildProxyHandler(target *url.URL, csrfToken string) http.Handler {
+	return buildProxyHandlerWithSidecars(target, csrfToken, nil)
+}
+
+func buildProxyHandlerWithSidecars(target *url.URL, csrfToken string, sidecarAllowed sidecarAllowFunc) http.Handler {
 	// Pure reverse proxy: HTTP/1.1 + WebSocket passthrough + zero-buffer streaming.
-	// Only replaces the 🎁 placeholder favicon tag in HTML SPA documents with Google's official Antigravity icons.
+	// Replaces the 🎁 placeholder favicon tag and injects a minimal same-origin iframe
+	// shim in HTML SPA documents so UI sidecars (e.g. Swarm) also work over remote/Tailscale access.
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
 	proxy.Transport = &http.Transport{
@@ -181,7 +652,7 @@ func buildProxyHandler(target *url.URL, csrfToken string) http.Handler {
 				if err != nil {
 					return err
 				}
-				updated := injectOfficialIconsHTML(body)
+				updated := injectMainWebUIHTML(body)
 				resp.Body = io.NopCloser(bytes.NewReader(updated))
 				resp.ContentLength = int64(len(updated))
 				resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
@@ -198,7 +669,113 @@ func buildProxyHandler(target *url.URL, csrfToken string) http.Handler {
 		http.Error(w, "Upstream language_server unavailable", http.StatusBadGateway)
 	}
 
+	sidecarTransport := &http.Transport{
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          64,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
+
+	serveSidecarProxy := func(w http.ResponseWriter, r *http.Request) {
+		port, restPath, needsRedirect, ok := parseSidecarProxyPath(r.URL.Path)
+		if !ok {
+			http.Error(w, "Invalid sidecar proxy path", http.StatusBadRequest)
+			return
+		}
+		if sidecarAllowed == nil || !sidecarAllowed(r.Context(), port) {
+			http.Error(w, "Sidecar port not authorized", http.StatusForbidden)
+			return
+		}
+		if needsRedirect {
+			dest := fmt.Sprintf("%s%d/", sidecarProxyPrefix, port)
+			if r.URL.RawQuery != "" {
+				dest += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, dest, http.StatusTemporaryRedirect)
+			return
+		}
+
+		upstreamURL := &url.URL{
+			Scheme: "http",
+			Host:   fmt.Sprintf("127.0.0.1:%d", port),
+		}
+		prefix := fmt.Sprintf("%s%d", sidecarProxyPrefix, port)
+		sp := &httputil.ReverseProxy{
+			FlushInterval: -1,
+			Transport:     sidecarTransport,
+			Director: func(req *http.Request) {
+				req.URL.Scheme = upstreamURL.Scheme
+				req.URL.Host = upstreamURL.Host
+				req.URL.Path = restPath
+				req.URL.RawPath = ""
+				req.Host = fmt.Sprintf("localhost:%d", port)
+				if req.Header.Get("Origin") != "" {
+					req.Header.Set("Origin", fmt.Sprintf("http://localhost:%d", port))
+				}
+				if ref := req.Header.Get("Referer"); ref != "" {
+					if ru, err := url.Parse(ref); err == nil && strings.HasPrefix(ru.Path, prefix) {
+						sub := strings.TrimPrefix(ru.Path, prefix)
+						if sub == "" {
+							sub = "/"
+						}
+						ru.Scheme = "http"
+						ru.Host = fmt.Sprintf("localhost:%d", port)
+						ru.Path = sub
+						req.Header.Set("Referer", ru.String())
+					}
+				}
+				req.Header.Del("Accept-Encoding")
+				req.Header.Del("If-None-Match")
+				req.Header.Del("If-Modified-Since")
+			},
+			ModifyResponse: func(resp *http.Response) error {
+				if cookies := resp.Header["Set-Cookie"]; len(cookies) > 0 {
+					rewritten := make([]string, len(cookies))
+					for i, c := range cookies {
+						rewritten[i] = rewriteSidecarSetCookie(c, port)
+					}
+					resp.Header["Set-Cookie"] = rewritten
+				}
+				if loc := resp.Header.Get("Location"); loc != "" {
+					resp.Header.Set("Location", rewriteSidecarLocation(loc, port))
+				}
+				if resp.Request != nil &&
+					resp.Request.Method == http.MethodGet &&
+					strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") &&
+					resp.Header.Get("Content-Encoding") == "" {
+					body, err := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if err != nil {
+						return err
+					}
+					updated := rewriteSidecarHTML(body, port)
+					resp.Body = io.NopCloser(bytes.NewReader(updated))
+					resp.ContentLength = int64(len(updated))
+					resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
+					resp.Header.Del("ETag")
+				}
+				return nil
+			},
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
+				if errors.Is(proxyErr, context.Canceled) {
+					return
+				}
+				log.Printf("[sidecar-proxy:%d] %s %s -> %v", port, r.Method, restPath, proxyErr)
+				http.Error(w, "Upstream sidecar unavailable", http.StatusBadGateway)
+			},
+		}
+		sp.ServeHTTP(w, r)
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, sidecarProxyPrefix) {
+			serveSidecarProxy(w, r)
+			return
+		}
 		if serveIconAsset(w, r) {
 			return
 		}
@@ -527,7 +1104,10 @@ func main() {
 		log.Fatalf("parse upstream url: %v", err)
 	}
 
-	handler := buildProxyHandler(target, csrfToken)
+	sidecarReg := newSidecarPortRegistry(target, csrfToken)
+	go sidecarReg.Start(ctx)
+
+	handler := buildProxyHandlerWithSidecars(target, csrfToken, sidecarReg.IsAllowed)
 
 	addr := fmt.Sprintf("%s:%d", *bind, *port)
 	srv := &http.Server{
