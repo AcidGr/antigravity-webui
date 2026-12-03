@@ -90,12 +90,12 @@ Skip the interactive menu with subcommands:
 
 ### 3. Direct Proxy Binary Flags (`./antigravity-webui`)
 
-You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configure via environment variables:
+You can pass flags after `fg` / `bg` (e.g., `agy-web bg --port 9000`) or configure via environment variables (or a gitignored `.env` / `.runtime/.env` file loaded automatically by `start.sh`):
 
 | Environment Variable | CLI Flag | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `PORT` | `--port` | `20307` | Local HTTP port to listen on |
-| `HOST` | `--bind` | `0.0.0.0` | Bind address (set `127.0.0.1` for localhost-only access) |
+| `HOST` | `--bind` | `0.0.0.0` | Bind address(es): single IP, comma-separated list, `127.0.0.1` (localhost-only), or `tailscale` (auto-binds `127.0.0.1` + detected Tailscale interface without exposing LAN) |
 | `AGY_WEBUI_PASSWORD` | `--password` | *(empty)* | Optional HTTP Basic Auth password (recommended if exposing on LAN) |
 | `AGY_APP_DATA_DIR` | `--app-data-dir` | `antigravity` | Data directory name under `~/.gemini/` (`antigravity` by default) |
 | `LS_BIN` | `--ls-bin` | `./bin/language_server` | Path to the official `language_server` binary |
@@ -156,6 +156,7 @@ Browser (Phone / Laptop / LAN)
 antigravity-webui (Go stdlib reverse proxy)
   ├─ Serves official embedded Antigravity favicon & manifest.webmanifest
   ├─ Replaces placeholder 🎁 favicon tag in HTML SPA routes
+  ├─ Proxies UI Sidecar gateways (e.g. Swarm) under same-origin /_sidecar_proxy/<port>/
   ├─ Sets loopback Host / Origin / local CSRF token header
   └─ Passes all JS, CSS, SSE, RPC, and WebSocket streams through unmodified
   │  HTTPS (https://127.0.0.1:<ephemeral-port>)

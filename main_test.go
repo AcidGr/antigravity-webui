@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -341,5 +343,39 @@ func TestSidecarProxyEndToEndAndRegistry(t *testing.T) {
 	wantLoc := fmt.Sprintf("/_sidecar_proxy/%d/board?x=1", sidecarPort)
 	if got := locResp.Header.Get("Location"); got != wantLoc {
 		t.Fatalf("sidecar redirect Location=%q want %q", got, wantLoc)
+	}
+}
+
+func TestResolveBindHostsAndTailscaleRange(t *testing.T) {
+	if !isTailscaleIPv4(net.ParseIP("100.64.0.1")) || !isTailscaleIPv4(net.ParseIP("100.127.255.254")) {
+		t.Fatalf("expected CGNAT range IPs to match Tailscale IPv4 range")
+	}
+	for _, nonTS := range []string{"127.0.0.1", "192.168.1.10", "10.0.0.5", "100.63.255.255", "100.128.0.1", "::1"} {
+		if isTailscaleIPv4(net.ParseIP(nonTS)) {
+			t.Fatalf("expected %s not to match Tailscale IPv4 range", nonTS)
+		}
+	}
+
+	fakeTS := func() []string { return []string{"100.64.0.10"} }
+	emptyTS := func() []string { return nil }
+
+	cases := []struct {
+		spec   string
+		detect func() []string
+		want   []string
+	}{
+		{"", fakeTS, []string{"0.0.0.0"}},
+		{"0.0.0.0", fakeTS, []string{"0.0.0.0"}},
+		{"127.0.0.1", fakeTS, []string{"127.0.0.1"}},
+		{"tailscale", fakeTS, []string{"127.0.0.1", "100.64.0.10"}},
+		{"local, tailscale", fakeTS, []string{"127.0.0.1", "100.64.0.10"}},
+		{"127.0.0.1,100.64.0.10,127.0.0.1", fakeTS, []string{"127.0.0.1", "100.64.0.10"}},
+		{"tailscale", emptyTS, []string{"127.0.0.1"}},
+	}
+	for _, tc := range cases {
+		got := resolveBindHosts(tc.spec, tc.detect)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("resolveBindHosts(%q) = %v, want %v", tc.spec, got, tc.want)
+		}
 	}
 }

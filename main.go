@@ -108,8 +108,6 @@ var (
 
 const mainSidecarIframeShim = `<script data-agy-sidecar-iframe-shim>(function(){
   var host=(location.hostname||"").toLowerCase();
-  var isLoopback=host==="localhost"||host==="127.0.0.1"||host==="::1"||host==="[::1]";
-  if(isLoopback&&location.protocol==="http:")return;
   function rewrite(el,val){
     if(typeof val!=="string"||!val)return val;
     if(el&&el.dataset&&el.dataset.testid==="browser-iframe")return val;
@@ -1001,6 +999,106 @@ func basicAuthMiddleware(password string, next http.Handler) http.Handler {
 	})
 }
 
+func isTailscaleIPv4(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	// Tailscale assigns addresses from the CGNAT range 100.64.0.0/10.
+	return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+func detectTailscaleIPv4s() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var preferred, fallback []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		name := strings.ToLower(iface.Name)
+		isTSName := strings.HasPrefix(name, "tailscale") || strings.HasPrefix(name, "ts")
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if !isTailscaleIPv4(ip) {
+				continue
+			}
+			s := ip.To4().String()
+			if isTSName {
+				preferred = append(preferred, s)
+			} else {
+				fallback = append(fallback, s)
+			}
+		}
+	}
+	chosen := preferred
+	if len(chosen) == 0 {
+		chosen = fallback
+	}
+	sort.Strings(chosen)
+	return dedupeStrings(chosen)
+}
+
+func dedupeStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func resolveBindHosts(spec string, detectTS func() []string) []string {
+	var hosts []string
+	for _, raw := range strings.Split(spec, ",") {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		switch strings.ToLower(tok) {
+		case "local", "loopback":
+			hosts = append(hosts, "127.0.0.1")
+		case "tailscale":
+			hosts = append(hosts, "127.0.0.1")
+			var tsIPs []string
+			if detectTS != nil {
+				tsIPs = detectTS()
+			}
+			if len(tsIPs) == 0 {
+				log.Printf("[antigravity-webui] Warning: bind=tailscale requested but no Tailscale IPv4 interface was found; listening on 127.0.0.1 only")
+			} else {
+				hosts = append(hosts, tsIPs...)
+			}
+		default:
+			hosts = append(hosts, tok)
+		}
+	}
+	hosts = dedupeStrings(hosts)
+	if len(hosts) == 0 {
+		return []string{"0.0.0.0"}
+	}
+	return hosts
+}
+
 func main() {
 	exePath, _ := os.Executable()
 	baseDir := filepath.Dir(exePath)
@@ -1012,7 +1110,7 @@ func main() {
 
 	defaultLS := envOr("LS_BIN", filepath.Join(baseDir, "bin", "language_server"))
 	port := flag.Int("port", envIntOr("PORT", 20307), "Local HTTP port to listen on")
-	bind := flag.String("bind", envOr("HOST", "0.0.0.0"), "Bind address")
+	bind := flag.String("bind", envOr("HOST", "0.0.0.0"), "Bind address(es): IP, comma-separated list, or 'tailscale' (127.0.0.1 + Tailscale interface)")
 	lsBin := flag.String("ls-bin", defaultLS, "Path to official Antigravity language_server binary")
 	appDataDir := flag.String("app-data-dir", envOr("AGY_APP_DATA_DIR", "antigravity"), "Antigravity data directory under ~/.gemini (default: antigravity)")
 	ideVersion := flag.String("ide-version", envOr("IDE_VERSION", ""), "IDE version reported to language_server")
@@ -1061,7 +1159,13 @@ func main() {
 	cmd := exec.Command(absLS, args...)
 	cmd.Dir = filepath.Dir(absLS)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := os.Environ()
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "AGY_WEBUI_PASSWORD=") || strings.HasPrefix(kv, "HOST=") || strings.HasPrefix(kv, "PORT=") {
+			continue
+		}
+		env = append(env, kv)
+	}
 	env = append(env, "PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cmd.Env = env
 
@@ -1109,29 +1213,42 @@ func main() {
 
 	handler := buildProxyHandlerWithSidecars(target, csrfToken, sidecarReg.IsAllowed)
 
-	addr := fmt.Sprintf("%s:%d", *bind, *port)
+	bindHosts := resolveBindHosts(*bind, detectTailscaleIPv4s)
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           basicAuthMiddleware(*password, handler),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		log.Fatalf("listen %s failed: %v", addr, err)
+	listeners := make([]net.Listener, 0, len(bindHosts))
+	listenURLs := make([]string, 0, len(bindHosts))
+	portStr := strconv.Itoa(*port)
+	for _, h := range bindHosts {
+		addr := net.JoinHostPort(h, portStr)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			for _, openLn := range listeners {
+				_ = openLn.Close()
+			}
+			log.Fatalf("listen %s failed: %v", addr, err)
+		}
+		listeners = append(listeners, ln)
+		listenURLs = append(listenURLs, "http://"+addr)
 	}
 
 	log.Printf("[antigravity-webui] Official WebUI ready (pure passthrough, zero patches)")
 	log.Printf("[antigravity-webui] Upstream: %s (pid=%d)", target.String(), lsPID)
-	log.Printf("[antigravity-webui] Listening on http://%s (local: http://127.0.0.1:%d)", addr, *port)
+	log.Printf("[antigravity-webui] Listening on %s", strings.Join(listenURLs, ", "))
 	if *password != "" {
 		log.Printf("[antigravity-webui] HTTP Basic Auth enabled")
 	}
 
-	srvErr := make(chan error, 1)
-	go func() {
-		srvErr <- srv.Serve(ln)
-	}()
+	srvErr := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		l := ln
+		go func() {
+			srvErr <- srv.Serve(l)
+		}()
+	}
 
 	select {
 	case <-ctx.Done():

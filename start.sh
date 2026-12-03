@@ -5,8 +5,51 @@ SOURCE="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
 cd "$DIR"
 
+load_env_file() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    line="${line#export }"
+    case "$line" in
+      *=*)
+        local k="${line%%=*}"
+        local v="${line#*=}"
+        k="$(printf '%s' "$k" | tr -d '[:space:]')"
+        [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        if [[ "$v" =~ ^\"(.*)\"$ ]] || [[ "$v" =~ ^\'(.*)\'$ ]]; then
+          v="${BASH_REMATCH[1]}"
+        fi
+        if [ -z "${!k+x}" ]; then
+          export "$k=$v"
+        fi
+        ;;
+    esac
+  done < "$f"
+}
+
+load_env_file "$DIR/.env"
+load_env_file "$DIR/.runtime/.env"
+
 export PORT="${PORT:-20307}"
 export HOST="${HOST:-0.0.0.0}"
+
+format_listen_target() {
+  case "$HOST" in
+    tailscale|TAILSCALE)
+      printf '127.0.0.1 + tailscale (port %s)' "$PORT"
+      ;;
+    *,*)
+      printf '%s (port %s)' "$HOST" "$PORT"
+      ;;
+    *)
+      printf 'http://%s:%s' "$HOST" "$PORT"
+      ;;
+  esac
+}
 
 RUNTIME_DIR="$DIR/.runtime"
 PID_FILE="$RUNTIME_DIR/webui.pid"
@@ -100,10 +143,18 @@ start_background() {
       rm -f "$PID_FILE"
       return 1
     fi
-    if curl -sf --max-time 1 "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
+    if [ "$code" = "200" ] || [ "$code" = "401" ]; then
+      local listen_line
+      listen_line="$(grep -m1 'Listening on ' "$LOG_FILE" 2>/dev/null | sed 's/.*Listening on //' || true)"
       echo "[launcher] Service is up!"
       echo "  Local URL : http://127.0.0.1:${PORT}"
-      echo "  Bind Addr : http://${HOST}:${PORT}"
+      if [ -n "$listen_line" ]; then
+        echo "  Listen    : ${listen_line}"
+      else
+        echo "  Bind Addr : $(format_listen_target)"
+      fi
       echo "  PID       : ${pid}"
       echo "  Log File  : ${LOG_FILE}"
       echo "  Stop Cmd  : agy-web stop"
@@ -207,7 +258,7 @@ show_status() {
   ver="$(local_version)"
   echo "Antigravity WebUI Status"
   echo "  Local version : ${ver}"
-  echo "  Target listen : http://${HOST}:${PORT}"
+  echo "  Target listen : $(format_listen_target)"
   local pid
   if pid="$(get_running_pid)"; then
     echo "  Service state : Running (PID ${pid})"
@@ -232,7 +283,7 @@ interactive_menu() {
     echo "  Antigravity WebUI Launcher"
     echo "========================================"
     echo "  Local version : ${ver}"
-    echo "  Listen target : http://${HOST}:${PORT}"
+    echo "  Listen target : $(format_listen_target)"
     echo "  Service state : ${state}"
     echo "----------------------------------------"
     echo "  1) Start service (Foreground / Background)"
