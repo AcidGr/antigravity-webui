@@ -938,8 +938,12 @@ var probeClient = &http.Client{
 	},
 }
 
-func servesWebUI(port int) bool {
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/", port), nil)
+// probeWebUI checks whether 127.0.0.1:port serves the official Antigravity
+// WebUI over the given scheme ("http" or "https") and returns that scheme on
+// success. language_server <= 2.37 only listens HTTPS; newer versions (2.42+)
+// listen HTTP when --https_server_port is 0, so try both.
+func probeWebUI(port int, scheme string) bool {
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s://127.0.0.1:%d/", scheme, port), nil)
 	if err != nil {
 		return false
 	}
@@ -959,7 +963,16 @@ func servesWebUI(port int) bool {
 	return strings.Contains(string(head), "__APP_CONFIG__")
 }
 
-func waitForWebUIPort(ctx context.Context, pid int, lsDone <-chan error) (int, error) {
+func servesWebUI(port int) string {
+	for _, scheme := range []string{"http", "https"} {
+		if probeWebUI(port, scheme) {
+			return scheme
+		}
+	}
+	return ""
+}
+
+func waitForWebUIPort(ctx context.Context, pid int, lsDone <-chan error) (string, int, error) {
 	deadline := time.NewTimer(45 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -968,15 +981,15 @@ func waitForWebUIPort(ctx context.Context, pid int, lsDone <-chan error) (int, e
 	for {
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return "", 0, ctx.Err()
 		case err := <-lsDone:
-			return 0, fmt.Errorf("language_server exited before becoming ready: %w", err)
+			return "", 0, fmt.Errorf("language_server exited before becoming ready: %w", err)
 		case <-deadline.C:
-			return 0, errors.New("timed out waiting for language_server WebUI port")
+			return "", 0, errors.New("timed out waiting for language_server WebUI port")
 		case <-ticker.C:
 			for _, p := range listeningPortsForPID(pid) {
-				if servesWebUI(p) {
-					return p, nil
+				if scheme := servesWebUI(p); scheme != "" {
+					return scheme, p, nil
 				}
 			}
 		}
@@ -1198,13 +1211,15 @@ func main() {
 
 	go watchOAuthURLFile(ctx, oauthURLFile)
 
-	lsPort, err := waitForWebUIPort(ctx, lsPID, lsDone)
+	lsScheme, lsPort, err := waitForWebUIPort(ctx, lsPID, lsDone)
 	if err != nil {
+		terminateLS()
 		log.Fatalf("language_server startup failed: %v (see %s)", err, lsLogPath)
 	}
 
-	target, err := url.Parse(fmt.Sprintf("https://127.0.0.1:%d", lsPort))
+	target, err := url.Parse(fmt.Sprintf("%s://127.0.0.1:%d", lsScheme, lsPort))
 	if err != nil {
+		terminateLS()
 		log.Fatalf("parse upstream url: %v", err)
 	}
 

@@ -379,3 +379,34 @@ func TestResolveBindHostsAndTailscaleRange(t *testing.T) {
 		}
 	}
 }
+
+func TestServesWebUISupportsHTTPAndHTTPS(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<html><head><script>window.__APP_CONFIG__={}</script></head><body></body></html>`)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		srv    *httptest.Server
+		scheme string
+	}{
+		{"http", httptest.NewServer(handler), "http"},
+		{"https", httptest.NewTLSServer(handler), "https"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer tc.srv.Close()
+			u, err := url.Parse(tc.srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			port, err := strconv.Atoi(u.Port())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := servesWebUI(port); got != tc.scheme {
+				t.Fatalf("servesWebUI(%d) = %q, want %q", port, got, tc.scheme)
+			}
+		})
+	}
+}

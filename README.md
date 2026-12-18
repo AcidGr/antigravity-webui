@@ -159,7 +159,7 @@ antigravity-webui (Go stdlib reverse proxy)
   ├─ Proxies UI Sidecar gateways (e.g. Swarm) under same-origin /_sidecar_proxy/<port>/
   ├─ Sets loopback Host / Origin / local CSRF token header
   └─ Passes all JS, CSS, SSE, RPC, and WebSocket streams through unmodified
-  │  HTTPS (https://127.0.0.1:<ephemeral-port>)
+  │  HTTP or HTTPS (auto-detected, 127.0.0.1:<ephemeral-port>)
   ▼
 bin/language_server --standalone (Unmodified official Google binary)
   │  gRPC / HTTPS
